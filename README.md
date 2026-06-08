@@ -2,6 +2,15 @@
 
 A real-time multi-camera object detection application built with Python, Flask, and YOLOv8.
 
+## How to Run
+
+```powershell
+python -m venv venv
+.\venv\Scripts\activate
+pip install -r requirements.txt
+python app.py
+```
+
 ---
 
 ## 1. Introduction
