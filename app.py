@@ -1,313 +1,151 @@
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>YOLOv8 Multi-Camera</title>
-    <style>
-      * {
-        box-sizing: border-box;
-        margin: 0;
-        padding: 0;
-      }
+from flask import Flask, Response, render_template, request, jsonify
+from ultralytics import YOLO
+import cv2
+import time
+import threading
 
-      body {
-        background: #0d1117;
-        color: #e6edf3;
-        font-family: "Segoe UI", Arial, sans-serif;
-        min-height: 100vh;
-      }
+app = Flask(__name__)
+model = YOLO('yolov8n.pt')
 
-      header {
-        background: #161b22;
-        border-bottom: 1px solid #30363d;
-        padding: 14px 24px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-      }
+CONFIDENCE_THRES = 0.4
+MAX_CAMERAS = 4
 
-      header h1 {
-        font-size: 1.2rem;
-        color: #58a6ff;
-        letter-spacing: 1px;
-      }
+cameras = {}
+cameras_lock = threading.Lock()
+cam_id_counter = 0
 
-      header span {
-        font-size: 0.85rem;
-        color: #8b949e;
-      }
 
-      .toolbar {
-        padding: 14px 24px;
-        background: #161b22;
-        border-bottom: 1px solid #30363d;
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-        align-items: center;
-      }
+def camera_thread(cam_id):
+    cam = cameras.get(cam_id)
+    if not cam:
+        return
 
-      .toolbar select,
-      .toolbar input {
-        background: #0d1117;
-        border: 1px solid #30363d;
-        color: #e6edf3;
-        padding: 7px 10px;
-        border-radius: 6px;
-        font-size: 0.9rem;
-        outline: none;
-      }
+    prev_time = time.time()
 
-      .toolbar input {
-        width: 220px;
-      }
+    while cam['active']:
+        success, frame = cam['cap'].read()
+        if not success or frame is None:
+            time.sleep(0.05)
+            continue
 
-      .toolbar input:focus {
-        border-color: #58a6ff;
-      }
+        frame = cv2.resize(frame, (640, 480))
 
-      .btn {
-        padding: 7px 16px;
-        border: none;
-        border-radius: 6px;
-        cursor: pointer;
-        font-size: 0.9rem;
-        font-weight: 600;
-        transition: opacity 0.2s;
-      }
+        results = model.predict(frame, conf=CONFIDENCE_THRES, verbose=False)
+        image = results[0].plot()
 
-      .btn:hover {
-        opacity: 0.85;
-      }
+        # Calculate FPS
+        now = time.time()
+        fps = 1.0 / (now - prev_time + 1e-9)
+        prev_time = now
+        cv2.putText(image, f"FPS: {fps:.1f}", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
-      .btn-add {
-        background: #238636;
-        color: #fff;
-      }
+        num_objects = len(results[0].boxes)
+        cv2.putText(image, f"Objects: {num_objects}", (10, 55),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
 
-      .btn-remove {
-        background: #da3633;
-        color: #fff;
-        font-size: 0.75rem;
-        padding: 4px 10px;
-      }
+        cv2.putText(image, cam['name'], (10, image.shape[0] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
 
-      #status {
-        padding: 6px 24px;
-        font-size: 0.82rem;
-        min-height: 28px;
-      }
+        # Encode frame as JPEG and store it for streaming
+        ret, buffer = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        if ret:
+            with cam['lock']:
+                cam['frame'] = buffer.tobytes()
 
-      .status-ok {
-        color: #3fb950;
-      }
-      .status-err {
-        color: #f85149;
-      }
+    cam['cap'].release()
 
-      .grid {
-        display: grid;
-        grid-template-columns: repeat(2, 1fr);
-        gap: 12px;
-        padding: 16px 24px;
-      }
 
-      @media (max-width: 600px) {
-        .grid {
-          grid-template-columns: 1fr;
+def generate_stream(cam_id):
+    """Yields MJPEG frames for a given camera."""
+    while True:
+        cam = cameras.get(cam_id)
+        if not cam or not cam['active']:
+            break
+
+        with cam['lock']:
+            frame = cam.get('frame')
+
+        if frame:
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
+        else:
+            time.sleep(0.03)
+
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+
+@app.route('/cameras', methods=['GET'])
+def list_cameras():
+    with cameras_lock:
+        result = {
+            cid: {'name': c['name'], 'source': c['source'], 'active': c['active']}
+            for cid, c in cameras.items()
         }
-      }
+    return jsonify(result)
 
-      .camera-card {
-        background: #161b22;
-        border: 1px solid #30363d;
-        border-radius: 10px;
-        overflow: hidden;
-      }
 
-      .camera-card img {
-        width: 100%;
-        display: block;
-      }
+@app.route('/add_camera', methods=['POST'])
+def add_camera():
+    global cam_id_counter
 
-      .card-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 8px 12px;
-        background: #0d1117;
-        font-size: 0.85rem;
-        color: #8b949e;
-      }
+    with cameras_lock:
+        if len(cameras) >= MAX_CAMERAS:
+            return jsonify({'error': f'Max {MAX_CAMERAS} cameras allowed'}), 400
 
-      .card-header strong {
-        color: #e6edf3;
-      }
+    data = request.json
+    source_type = data.get('type')
+    source = data.get('source')
+    name = data.get('name', f'Camera {cam_id_counter + 1}')
 
-      .empty-state {
-        grid-column: 1 / -1;
-        text-align: center;
-        padding: 60px 20px;
-        color: #8b949e;
-      }
+    # Webcam uses an integer index, IP/mobile use a URL string
+    cv_source = int(source) if source_type == 'webcam' else source
 
-      .empty-state .icon {
-        font-size: 3rem;
-        margin-bottom: 12px;
-      }
+    cap = cv2.VideoCapture(cv_source)
+    if not cap.isOpened():
+        return jsonify({'error': 'Could not open camera. Check the source.'}), 400
 
-      #source-hint {
-        font-size: 0.78rem;
-        color: #8b949e;
-        align-self: center;
-      }
-    </style>
-  </head>
-  <body>
-    <header>
-      <h1>🎯 YOLOv8 Multi-Camera</h1>
-      <span id="cam-count">0 / 4 cameras</span>
-    </header>
-
-    <div class="toolbar">
-      <select id="cam-type" onchange="updateHint()">
-        <option value="ip">IP Camera (URL)</option>
-        <option value="mobile">Mobile (IP Webcam)</option>
-        <option value="webcam">PC Webcam (index)</option>
-      </select>
-      <input
-        id="cam-source"
-        type="text"
-        placeholder="http://192.168.1.x:8080/video"
-      />
-      <input
-        id="cam-name"
-        type="text"
-        placeholder="Camera name (optional)"
-        style="width: 170px"
-      />
-      <button class="btn btn-add" onclick="addCamera()">+ Add Camera</button>
-      <span id="source-hint">Enter the stream URL</span>
-    </div>
-
-    <div id="status"></div>
-
-    <div class="grid" id="grid">
-      <div class="empty-state">
-        <div class="icon">📷</div>
-        <p>No cameras added yet. Use the toolbar above to add one.</p>
-      </div>
-    </div>
-
-    <script>
-      let cameras = {};
-
-      // Update the placeholder and hint based on the selected camera type
-      function updateHint() {
-        const type = document.getElementById("cam-type").value;
-        const src = document.getElementById("cam-source");
-        const hint = document.getElementById("source-hint");
-        if (type === "webcam") {
-          src.placeholder = "0  (or 1, 2 ...)";
-          hint.textContent = "Index of the PC webcam";
-        } else if (type === "mobile") {
-          src.placeholder = "http://10.0.9.200:8080/video";
-          hint.textContent = "IP Webcam app stream URL";
-        } else {
-          src.placeholder = "http://192.168.1.x:554/stream";
-          hint.textContent = "RTSP or HTTP stream URL";
-        }
-      }
-
-      function setStatus(msg, ok = true) {
-        const el = document.getElementById("status");
-        el.textContent = msg;
-        el.className = ok ? "status-ok" : "status-err";
-      }
-
-      function updateCount() {
-        const n = Object.keys(cameras).length;
-        document.getElementById("cam-count").textContent = `${n} / 4 cameras`;
-      }
-
-      async function addCamera() {
-        const type = document.getElementById("cam-type").value;
-        const source = document.getElementById("cam-source").value.trim();
-        const name =
-          document.getElementById("cam-name").value.trim() ||
-          `Camera ${Object.keys(cameras).length + 1}`;
-
-        if (!source) {
-          setStatus("Please enter a source.", false);
-          return;
-        }
-        if (Object.keys(cameras).length >= 4) {
-          setStatus("Maximum 4 cameras reached.", false);
-          return;
+    with cameras_lock:
+        cam_id = cam_id_counter
+        cam_id_counter += 1
+        cameras[cam_id] = {
+            'cap': cap,
+            'frame': None,
+            'lock': threading.Lock(),
+            'active': True,
+            'source': str(source),
+            'name': name,
         }
 
-        setStatus("Connecting…");
+    # Start a background thread for this camera
+    t = threading.Thread(target=camera_thread, args=(cam_id,), daemon=True)
+    t.start()
+    cameras[cam_id]['thread'] = t
 
-        try {
-          const res = await fetch("/add_camera", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ type, source, name }),
-          });
-          const data = await res.json();
+    return jsonify({'id': cam_id, 'name': name})
 
-          if (!res.ok) {
-            setStatus(data.error || "Error", false);
-            return;
-          }
 
-          cameras[data.id] = { name: data.name };
-          renderCamera(data.id, data.name);
-          updateCount();
-          setStatus(`✔ ${data.name} connected`);
-          document.getElementById("cam-source").value = "";
-          document.getElementById("cam-name").value = "";
-        } catch (e) {
-          setStatus("Connection failed: " + e.message, false);
-        }
-      }
+@app.route('/remove_camera/<int:cam_id>', methods=['DELETE'])
+def remove_camera(cam_id):
+    with cameras_lock:
+        cam = cameras.get(cam_id)
+        if not cam:
+            return jsonify({'error': 'Camera not found'}), 404
+        cam['active'] = False
+        del cameras[cam_id]
+    return jsonify({'success': True})
 
-      function renderCamera(id, name) {
-        const empty = document.querySelector(".empty-state");
-        if (empty) empty.remove();
 
-        const card = document.createElement("div");
-        card.className = "camera-card";
-        card.id = `card-${id}`;
-        card.innerHTML = `
-          <div class="card-header">
-            <strong>${name}</strong>
-            <button class="btn btn-remove" onclick="removeCamera(${id})">✕ Remove</button>
-          </div>
-          <img src="/video_feed/${id}" alt="${name}"/>
-        `;
-        document.getElementById("grid").appendChild(card);
-      }
+@app.route('/video_feed/<int:cam_id>')
+def video_feed(cam_id):
+    if cam_id not in cameras:
+        return 'Camera not found', 404
+    return Response(generate_stream(cam_id),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
 
-      async function removeCamera(id) {
-        await fetch(`/remove_camera/${id}`, { method: "DELETE" });
-        const card = document.getElementById(`card-${id}`);
-        if (card) card.remove();
-        delete cameras[id];
-        updateCount();
-        setStatus("Camera removed.");
 
-        if (Object.keys(cameras).length === 0) {
-          document.getElementById("grid").innerHTML = `
-            <div class="empty-state">
-              <div class="icon">📷</div>
-              <p>No cameras added yet. Use the toolbar above to add one.</p>
-            </div>`;
-        }
-      }
-
-      updateHint();
-    </script>
-  </body>
-</html>
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
